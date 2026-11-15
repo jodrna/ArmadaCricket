@@ -17,6 +17,14 @@ mpl.use('TkAgg')
 from pathlib import Path
 user_name = Path.home()
 from db import engine
+import os
+# one-ball RA_Sum glitch fixes (b8, user 8 Nov 2026): default OFF until tested and the user's OK
+RA_FIX_NEWBAT = os.environ.get('RA_FIX_NEWBAT', '0') == '1'
+RA_FIX_STRIKE = os.environ.get('RA_FIX_STRIKE', '1') == '1'   # ON from 8 Nov 2026 (user); RA_FIX_STRIKE=0 = old
+# RA_FIX_BATTERS (b8, user 8 Nov 2026; ON after the logic checks, RA_FIX_BATTERS=0 = old): batters by id, the real batting order
+#   so far, plain rating before a batter comes in - see raSumBatters.py
+RA_FIX_BATTERS = os.environ.get('RA_FIX_BATTERS', '1') == '1'
+import raSumBatters
 from paths import PROJECT_ROOT
 from datetime import date
 
@@ -37,7 +45,51 @@ raw_data_og = raw_data_og.drop_duplicates(subset=['ID'])
 # # raw_data_og = raw_data_og[raw_data_og.matchid == 1233979]
 bowler_data = pd.read_sql_query("""select bowler, playerid as bowlerid, matchid as "matchID", competition, host, date, run_rating as run_rating_pr_bo, wkt_rating as wkt_rating_pr_bo from player_ratings.bowler_ratings_historic_w""", con=connection)
 batter_data = pd.read_sql_query("""select batter as "batsmanName", playerid as batterid, matchid as "matchID", competition, host, date, run_rating as run_rating_pr_ba, wkt_rating as wkt_rating_pr_ba, balls_faced as balls_faced_pr_ba, ord as ord_pr_ba from player_ratings.batter_ratings_historic_w""", con=connection)
-ground_data = pd.read_sql_query("""select matchid as "matchID", venue, innperiod as "inningPhase", reverted_runs, reverted_wkts, reverted_runs_2nd, reverted_wkts_2nd, runsratio_ground, wktsratio_ground from player_ratings.ground_table_w""", con=connection)
+# LINE-UP terms on the historic ratings (b8, user 8 Nov 2026): ON by default since 13 Nov 2026 (user: 'it should be turned on regardless'); RA_LINEUP=0 switches them off -
+#   T20I batters' XI strength (men) and every bowler's attack strength, from the ratings step 5b files (lineupHistoric.py)
+if __import__('os').environ.get('RA_LINEUP', '1') == '1':
+    import lineupHistoric
+    batter_data, bowler_data = lineupHistoric.apply('women', batter_data, bowler_data)
+# RA_GROUND_ASOF_FILE (user via b8, 11 Nov 2026): the history's ground values come from the AS-OF ground table - every normal
+# level built from matches BEFORE the match date (ground_table_update writes it beside the DB table on every run, CSV only) -
+# so the history the backtests and the step 5 / chase / blend fits use has no ground hindsight. The ratings / DB / live table
+# stays the 'all' one, and the stored realexp values were built with it, so the DB's day values are still read for the bowler
+# exposures' day-out ratio below. RA_GROUND_ASOF_FILE=<path> = another file, =0 = the DB table; a missing file falls back to the
+# DB table with a warning.
+_gdb = pd.read_sql_query("""select matchid as "matchID", venue, innperiod as "inningPhase", reverted_runs, reverted_wkts, reverted_runs_2nd, reverted_wkts_2nd, runsratio_ground, wktsratio_ground, runs_day, wkts_day, runs_ground_year, wkts_ground_year from player_ratings.ground_table_w""", con=connection)
+_gaf = os.environ.get('RA_GROUND_ASOF_FILE', str(PROJECT_ROOT / 'DatabaseChanges_w/outputs/ground_table_w_asof.csv'))
+GROUND_ASOF = _gaf != '0' and os.path.exists(_gaf)
+if GROUND_ASOF:
+    ground_data = pd.read_csv(_gaf, usecols=['matchid', 'venue', 'venueid', 'innperiod', 'reverted_runs', 'reverted_wkts', 'reverted_runs_2nd', 'reverted_wkts_2nd',
+                                              'runsratio_ground', 'wktsratio_ground', 'runs_day', 'wkts_day', 'runs_ground_year', 'wkts_ground_year']) \
+        .rename(columns={'matchid': 'matchID', 'innperiod': 'inningPhase'})
+    print(f'ground values: the as-of table {os.path.basename(_gaf)} ({ground_data.matchID.nunique():,} matches)', flush=True)
+else:
+    if _gaf != '0':
+        print(f'WARNING: no as-of ground table at {_gaf} - using the DB table (all matches: the history gets ground hindsight)', flush=True)
+    ground_data = _gdb.copy()
+# RA_GROUND_RECENT (b8, user 10 Nov 2026): the ground's NORMAL level is TIME-AWARE - the venue's year value (the ground table's
+# chain: that year -> the years either side -> all years) x the match row's phase ratio (reverted_* / *_day) - instead of the one
+# all-years value per venue (runsratio_ground), so a ground that changed is followed (R Premadasa: 2015-18 scored 1.01-1.15 v
+# expected, 2021-24 0.81-0.94). Every use below reads it: the latest earlier value (ground_runs), the phase values (_nonDay), the
+# bowler exposures' day-out ratio, conditions so far. Live reads dataClean's latest ground_runs per venue = the latest year's level.
+# RA_GROUND_RECENT=0 = the all-years value, as before.
+# DEFAULT OFF (user via b8, 11 Nov 2026): the DB table is built on ALL matches, so the year value holds the match's own scoring
+# and the rest of its season - hindsight that inflated history (men innings-1 corr 0.374 -> 0.450; with the match left out
+# 0.351 v 0.340 all-years). It goes back on with the AS-OF ground table (year so far as of the match date), when that's installed.
+# with the as-of table the year value is the year SO FAR as of the match date (no hindsight), so it's on by default there
+if os.environ.get('RA_GROUND_RECENT', '1' if GROUND_ASOF else '0') == '1':
+    for _c, _rv, _d, _y in (('runsratio_ground', 'reverted_runs', 'runs_day', 'runs_ground_year'), ('wktsratio_ground', 'reverted_wkts', 'wkts_day', 'wkts_ground_year')):
+        _rec = ground_data[_y] * ground_data[_rv] / ground_data[_d].where(ground_data[_d] > 0)
+        _ok = np.isfinite(_rec) & (_rec > 0)
+        ground_data[_c] = np.where(_ok, _rec, ground_data[_c])
+    print(f'RA_GROUND_RECENT: time-aware normal ground level on {_ok.mean():.1%} of ground rows', flush=True)
+ground_data = ground_data.drop(columns=['runs_day', 'wkts_day', 'runs_ground_year', 'wkts_ground_year'])
+# venueKey (user 10 Nov 2026): ground lookups by the merged VENUE ID, not the name (one ground under two names = one ground;
+# different grounds sharing a name stay apart; ids of the same ground merged by the builder's id map). The DB table has venueid
+# from 11 Nov; the ball data's venueid comes from 1_getData. Without one: the name, as before
+_vmap = pd.read_csv(PROJECT_ROOT / 'DatabaseChanges_w/auxiliaries/venueIdMap_women.csv').set_index('venueid')['canonical_venueid'].to_dict() if (PROJECT_ROOT / 'DatabaseChanges_w/auxiliaries/venueIdMap_women.csv').exists() else {}
+ground_data['venueKey'] = ground_data['venueid'].astype('Int64').replace(_vmap).astype(str) if 'venueid' in ground_data else 'name:' + ground_data['venue'].astype(str)
 wktvalues = pd.read_sql_query("""select overno as "overNumber", wktslost as "totalInningWickets", wktvalue from player_ratings.wkt_values_w""", con=connection)
 bblvalues = pd.read_sql_query("""select over as "overNumber", runs_ratio as bbl_runs_ratio, wkts_ratio as bbl_wkts_ratio from player_ratings.bbl_csv_w""", con=connection)
 #
@@ -76,7 +128,7 @@ raw_data['count1'] = 1
 raw_data['is_legal'] = np.where((raw_data['isWide'] == 1) | (raw_data['isNoball'] == 1), 0, 1)
 raw_data.sort_values(by=['matchID', 'inningNumber', 'inningBallNumber', 'is_legal', 'ID'], ascending=[True, True, True, True, True], inplace=True)
 raw_data = raw_data.reset_index(drop=True)
-raw_data = raw_data.loc[:, ['matchID', 'venue', 'inningNumber', 'date', 'host', 'competition', 'ID', 'inningBallNumber', 'is_legal', 'ord_real', 'batsmanBallsFaced', 'nonstrikerName', 'battingTeam', 'overNumber', 'inningBallsRemaining', 'totalInningWickets', 'ord', 'batsmanName', 'bowler', 'batterid', 'bowlerid', 'inningPhase', 'realexprbat', 'realexpwbat', 'realexprbowl', 'realexpwbowl', 'ovrexpr', 'ovrexpw', 'isPowerSurge', 'isValid', 'batsmanRuns', 'totalRuns', 'byeRuns', 'noballRuns', 'wideRuns']]
+raw_data = raw_data.loc[:, ['matchID', 'venue'] + (['venueid'] if 'venueid' in raw_data else []) + ['inningNumber', 'date', 'host', 'competition', 'ID', 'inningBallNumber', 'is_legal', 'ord_real', 'batsmanBallsFaced', 'nonstrikerName', 'battingTeam', 'overNumber', 'inningBallsRemaining', 'totalInningWickets', 'ord', 'batsmanName', 'bowler', 'batterid', 'bowlerid', 'inningPhase', 'realexprbat', 'realexpwbat', 'realexprbowl', 'realexpwbowl', 'ovrexpr', 'ovrexpw', 'isPowerSurge', 'isValid', 'batsmanRuns', 'totalRuns', 'byeRuns', 'noballRuns', 'wideRuns']]
 # his_max_date0 = raw_data['date'].max()
 ##get recovery values as back up for the historic player ratings, in case historic values aren't available for specifc games
 # Fallbacks WITHOUT future data (2026-10-14). ratings_historic rows are PRE-match (a match's row is the rating going into
@@ -91,7 +143,7 @@ def latest_before(keys, table, by, cols):
     for frame in (k, t):
         frame['date'] = pd.to_datetime(frame['date']).astype('datetime64[ns]')
         for col in by:
-            frame[f'_{col}'] = frame[col].astype('float64') if col != 'venue' else frame[col].astype(str)
+            frame[f'_{col}'] = frame[col].astype('float64') if col not in ('venue', 'venueKey') else frame[col].astype(str)
     k, t = k.dropna(subset=['date']), t.dropna(subset=['date'] + cols, how='any').drop(columns=by)
     byKey = [f'_{col}' for col in by]
     out = pd.merge_asof(k.sort_values('date'), t.sort_values('date'), on='date', by=byKey, allow_exact_matches=False)
@@ -107,14 +159,26 @@ recoveries_bowl = latest_before(raw_data, bowler_data, ['bowlerid'], ['run_ratin
 recoveries_bowl.rename(columns={'run_rating_pr_bo': 'oppo_bowl_runs_old', 'wkt_rating_pr_bo': 'oppo_bowl_wkts_old'}, inplace=True)
 # ground normal by phase: the venue's latest earlier ground_table row (ground_table has no date - matches get theirs from
 # the ball data, so rows for matches not in it can't serve as an earlier row)
+if 'venueid' in raw_data:
+    raw_data['venueKey'] = raw_data['venueid'].astype('Int64').replace(_vmap).astype(str)
+else:
+    raw_data['venueKey'] = raw_data['matchID'].map(ground_data.drop_duplicates('matchID').set_index('matchID')['venueKey'])
+raw_data['venueKey'] = raw_data['venueKey'].where(raw_data['venueKey'].notna() & (raw_data['venueKey'] != '<NA>'), 'name:' + raw_data['venue'].astype(str))
 groundDated = ground_data.merge(matchDates, on='matchID', how='inner')
-recoveries_ground = latest_before(raw_data, groundDated, ['venue', 'inningPhase'], ['runsratio_ground', 'wktsratio_ground'])
+recoveries_ground = latest_before(raw_data, groundDated, ['venueKey', 'inningPhase'], ['runsratio_ground', 'wktsratio_ground'])
 recoveries_ground.rename(columns={'runsratio_ground': 'ground_runs', 'wktsratio_ground': 'ground_wkts'}, inplace=True)
 
 raw_data = raw_data.merge(recoveries_bat, on=['matchID', 'batterid'], how='left')
 raw_data = raw_data.merge(recoveries_ord, on=['matchID', 'batterid'], how='left')
 raw_data = raw_data.merge(recoveries_bowl, on=['matchID', 'bowlerid'], how='left')
-raw_data = raw_data.merge(recoveries_ground, on=['matchID', 'venue', 'inningPhase'], how='left')
+if GROUND_ASOF:   # the match's OWN as-of row is the most up-to-date value known before it; the latest earlier row only where it has none
+    _own = ground_data.drop_duplicates(['matchID', 'inningPhase'])[['matchID', 'inningPhase', 'runsratio_ground', 'wktsratio_ground']] \
+        .rename(columns={'runsratio_ground': '_ownR', 'wktsratio_ground': '_ownW'})
+    recoveries_ground = recoveries_ground.merge(_own, on=['matchID', 'inningPhase'], how='left')
+    recoveries_ground['ground_runs'] = recoveries_ground['_ownR'].fillna(recoveries_ground['ground_runs'])
+    recoveries_ground['ground_wkts'] = recoveries_ground['_ownW'].fillna(recoveries_ground['ground_wkts'])
+    recoveries_ground = recoveries_ground.drop(columns=['_ownR', '_ownW'])
+raw_data = raw_data.merge(recoveries_ground, on=['matchID', 'venueKey', 'inningPhase'], how='left')
 raw_data[['oppo_bat_runs_old', 'oppo_bat_wkts_old', 'oppo_bowl_runs_old', 'oppo_bowl_wkts_old', 'ground_runs', 'ground_wkts']] = \
     raw_data[['oppo_bat_runs_old', 'oppo_bat_wkts_old', 'oppo_bowl_runs_old', 'oppo_bowl_wkts_old', 'ground_runs', 'ground_wkts']].fillna(1.0)
 raw_data_test00000 = raw_data[raw_data.competition == 'The Hundred (Women\'s Comp)']
@@ -214,6 +278,7 @@ raw_data['ovrexpr_bbl'] = raw_data['ovrexpr'] / raw_data['bbl_runs_ratio']
 raw_data['ovrexpw_bbl'] = raw_data['ovrexpw'] / raw_data['bbl_wkts_ratio']
 
 #merge in wkt_values and make the wkt_value * exp_wkts values so we have a value in runs for exp totalInningWickets
+# wicket values: the DB table is the one source (13 Nov 2026, user: the sim-built values ADOPTED there by step 8; the RA_WKTV=sim trial switch removed)
 wktvalues = wktvalues.drop_duplicates(subset=['overNumber', 'totalInningWickets'])
 raw_data = raw_data.merge(wktvalues, on=('overNumber', 'totalInningWickets'), how='left')
 raw_data['bat_exp_wktvalue'] = raw_data['wktvalue'] * raw_data['realexpwbat']
@@ -235,6 +300,9 @@ bowlSplitRuns, bowlSplitWkts = rss.bowler_multipliers(raw_data, splitStyle, spli
 # innings sum below (rar_bowl_sum x groundCondSoFar at the ball - one estimate for all the balls still to come, never each
 # future ball's own). Wickets stay at the normal level, as the pitch blend. Still in realexp: the actual BBL surge factor.
 _gd = ground_data.drop_duplicates(subset=['matchID', 'inningPhase'])[['matchID', 'inningPhase', 'reverted_runs', 'reverted_wkts', 'runsratio_ground', 'wktsratio_ground']]
+if GROUND_ASOF:   # the day value realexp used is the DB table's, not the as-of table's
+    _gd = _gd.drop(columns=['reverted_runs', 'reverted_wkts']).merge(_gdb.drop_duplicates(subset=['matchID', 'inningPhase'])[['matchID', 'inningPhase', 'reverted_runs', 'reverted_wkts']],
+                                                                     on=['matchID', 'inningPhase'], how='left')
 _gb = raw_data[['matchID', 'inningPhase']].merge(_gd, on=['matchID', 'inningPhase'], how='left')
 assert len(_gb) == len(raw_data)
 _normR, _normW = _gb['runsratio_ground'].to_numpy(), _gb['wktsratio_ground'].to_numpy()
@@ -353,6 +421,16 @@ raw_data['er_tc_smooth_basic'] = model.predict(X_predict)
 raw_data['er_tc_smooth_basic'] = np.maximum(0, raw_data['er_tc_smooth_basic'])
 raw_data['ew_tc_smooth_basic'] = model2.predict(X_predict)
 raw_data['ew_tc_smooth_basic'] = np.maximum(0, raw_data['ew_tc_smooth_basic'])
+_basicFit = (poly, model, model2)   # kept for RA_FIX_STRIKE (poly / model are reused below)
+# the curves for the live RA_Sum (liveRaSum.py) - saved, nothing else changes (b8, user 3 Nov 2026)
+import raSumCurves
+raSumCurves.save_basic('women', poly, model, model2)
+raSumCurves.save_raw('women', er_tc_avg_now=er_tc_avg_now)
+# RA_Sum's exposures from the sim-built tables (raSumTables.py; run it BEFORE this script) instead of the fitted curves - DEFAULT
+# since 3 Nov 2026 (b8, user); RA_SUM_TABLES=0 = the old curves. See raSumTablesApply.py
+import raSumTablesApply
+if raSumTablesApply.ON:
+    _kInBat = raSumTablesApply.apply_basic(raw_data, 'women')
 
 ##### calc for balls faced per ord per situation:
 raw_data_inns1 = raw_data.copy()
@@ -485,6 +563,8 @@ model12 = LinearRegression()
 model12.fit(X12, y12)
 model22 = LinearRegression()
 model22.fit(X12, y22)
+raSumCurves.save_rest('women', expr_pred, poly12, model12, model22, splitShareNow, splitShareCard, wktvalues, bblvalues, raw_data)
+raSumCurves.save_raw('women', expr_pred=expr_pred, expr_pred2=expr_pred2)
 # expr_pred2['er_tc_ground_smooth'] = model12.predict(X12)
 # expr_pred2['er_tc_ground_smooth'] = np.maximum(expr_pred['er_tc_ground_smooth'], 0)
 # expr_pred2['ew_tc_ground_smooth'] = model22.predict(X12)
@@ -511,6 +591,8 @@ raw_data['er_tc_3'] = model12.predict(X_predict24)
 raw_data['er_tc_3'] = np.maximum(raw_data['er_tc_3'], 0)
 raw_data['ew_tc_3'] = model22.predict(X_predict24)
 raw_data['ew_tc_3'] = np.maximum(raw_data['ew_tc_3'], 0)
+if raSumTablesApply.ON:
+    raSumTablesApply.apply_ground(raw_data, 'women')
 
 # ---- pitch on the day: conditions so far (auxiliaries/conditionsSoFar.py and conditionsSoFar2nd.py, armadacricket-d0) ----
 # The day version of RA_Sum used the match's full post-match reverted day value (ground_table reverted_runs / _2nd) from
@@ -554,6 +636,16 @@ csFactor1 = 1 + csW1 * (np.where(csOk, csSums['A'] / csSums['E'].where(csSums['E
 csInn1 = cs.loc[(cs['inningNumber'] == 1).to_numpy() & ~csIncomplete].groupby('matchID')[['A', 'E']].sum()
 csInn1Ratio = (csInn1['A'] / csInn1['E'].where(csInn1['E'] > 0)).reindex(cs['matchID']).fillna(1.0).to_numpy()
 csS = condSoFar2['startShareRuns'].iloc[0] * (csInn1Ratio - 1)
+# chase start carry BY YEAR (user 8 Nov 2026, 2a): auxiliaries/conditionsSoFar2ndByYear_w.csv (year, C) = the carry at the chase
+# start fitted on years up to the year before only (rolling, no hindsight; conditionsSoFar2nd's free start share, fitted directly),
+# years outside the file clipped to its ends. Used when the file exists (women since 8 Nov; men not yet); RA_CS2_BYYEAR=0 turns it
+# off (one startShareRuns for every year, as before). Live uses the all-years C in conditionsSoFar2nd_w.csv
+_csByYear = PROJECT_ROOT / 'women/expBall&runsToCome/auxiliaries/conditionsSoFar2ndByYear_w.csv'
+if _csByYear.exists() and __import__('os').environ.get('RA_CS2_BYYEAR', '1') != '0':
+    _cy = pd.read_csv(_csByYear).set_index('year')['C']
+    _yr = pd.to_datetime(raw_data['date']).dt.year.clip(lower=_cy.index.min(), upper=_cy.index.max())
+    csS = _yr.map(_cy).to_numpy() * (csInn1Ratio - 1)
+    print(f'chase start carry by year (conditionsSoFar2ndByYear_w.csv): ' + ', '.join(f'{y} {c:.3f}' for y, c in _cy.items()), flush=True)
 csW2 = condSoFar2['wThisRuns'].reindex(csN.clip(upper=condSoFar2.index.max())).fillna(0).to_numpy()
 csX = np.where(csOk, csSums['A'] / (csSums['E'].where(csSums['E'] > 0) * (1 + csS)) - 1, 0.0)
 csFactor2 = (1 + csS) * (1 + csW2 * csX)
@@ -597,6 +689,9 @@ seenLineups = raw_data.loc[raw_data['batsmanName'].notna(), ['matchID', 'batting
 seenLineups = seenLineups.rename(columns={'batsmanName': 'batter', 'ord_real': 'carded'})
 seenLineups = seenLineups.merge(lineups.loc[:, ['matchID', 'battingTeam']].drop_duplicates().assign(_hasLineup=1), on=['matchID', 'battingTeam'], how='left')
 lineups = pd.concat([lineups, seenLineups[seenLineups['_hasLineup'].isna()].drop(columns=['_hasLineup'])], ignore_index=True)
+if RA_FIX_BATTERS:   # every batter test / join below by id (raSumBatters.py); raw_data is in delivery order here
+    raSumBatters.use_ids(raw_data, raw_data_og, lineups)
+    batterArrivals = raSumBatters.arrivals(raw_data)
 # lineups.to_csv(fr'{user_name}\Documents\Tempdata\lineups_w.csv', index=False)
 
 
@@ -695,21 +790,41 @@ his['date'] = pd.to_datetime(his['date'])
 his['year'] = his['date'].dt.year
 his = his.loc[:, ['competition', 'inningBallsRemaining', 'totalInningWickets', 'matchID', 'batsmanName', 'nonstrikerName', 'battingTeam', 'ID', 'inningBallNumber', 'is_legal', 'inningNumber', 'er_tc_smooth_basic',  'ew_tc_smooth_basic', 'rar_ground_sum', 'raw_ground_sum', 'rar_ground_sum_nonDay', 'raw_ground_sum_nonDay', 'rar_bowl_sum', 'raw_bowl_sum', 'rar_bbl_sum', 'raw_bbl_sum', 'year', 'batsmanBallsFaced', 'nonstriker_batsmanballs', 'form_striker', 'form_nonstriker']]
 his = his.merge(lineups, on=('matchID', 'battingTeam')) #
-his['in_now'] = np.where((his['batsmanName'] == his['batter']) | (his['nonstrikerName'] == his['batter']), 1, 0)
-his['out'] = np.where((his['carded'] >= his['totalInningWickets'] + 2) | (his['in_now'] == 1), 1, 0)
-his['wkts_till_bat'] = np.maximum((his['carded'] - his['totalInningWickets']) - 2, 0)
+if RA_FIX_BATTERS:   # in / seen / still to come and every position from the real order so far (raSumBatters.real_order)
+    raSumBatters.real_order(his, raw_data, batterArrivals)
+else:
+    his['in_now'] = np.where((his['batsmanName'] == his['batter']) | (his['nonstrikerName'] == his['batter']), 1, 0)
+    his['out'] = np.where((his['carded'] >= his['totalInningWickets'] + 2) | (his['in_now'] == 1), 1, 0)
+    his['wkts_till_bat'] = np.maximum((his['carded'] - his['totalInningWickets']) - 2, 0)
 bat_ratings_game = raw_data.loc[:, ['matchID', 'batsmanName', 'oppo_bat_runs', 'oppo_bat_wkts', 'oppo_bat_runs_preadj', 'oppo_bat_wkts_preadj', 'expected_ord_rounded']].drop_duplicates(subset=['matchID', 'batsmanName'])
 bat_ratings_game.columns = ['matchID', 'batter', 'oppo_bat_runs', 'oppo_bat_wkts', 'oppo_bat_runs_preadj', 'oppo_bat_wkts_preadj', 'expected_ord_rounded']
 his = his.merge(bat_ratings_game, how='left', on=('matchID', 'batter'))
 # batters on the card who haven't faced a ball in this match yet: their own pre-match row for this match, else their
 # latest row before it, else 1 below (was their career mean by name / by competition, which included future matches)
 cardKeys = his.loc[:, ['matchID', 'batterid']].drop_duplicates().merge(matchDates, on='matchID', how='left')
-cardRatings = cardKeys.merge(batter_data.loc[:, ['matchID', 'batterid', 'run_rating_pr_ba', 'wkt_rating_pr_ba']], on=['matchID', 'batterid'], how='left')
-cardEarlier = latest_before(cardKeys, batter_data, ['batterid'], ['run_rating_pr_ba', 'wkt_rating_pr_ba'])
+cardRatings = cardKeys.merge(batter_data.loc[:, ['matchID', 'batterid', 'run_rating_pr_ba', 'wkt_rating_pr_ba', 'ord_pr_ba']], on=['matchID', 'batterid'], how='left')
+cardEarlier = latest_before(cardKeys, batter_data, ['batterid'], ['run_rating_pr_ba', 'wkt_rating_pr_ba', 'ord_pr_ba'])
 cardRatings = cardRatings.merge(cardEarlier, on=['matchID', 'batterid'], how='left', suffixes=('', '_earlier'))
 cardRatings['oppo_bat_runs_card'] = cardRatings['run_rating_pr_ba'].fillna(cardRatings['run_rating_pr_ba_earlier'])
 cardRatings['oppo_bat_wkts_card'] = cardRatings['wkt_rating_pr_ba'].fillna(cardRatings['wkt_rating_pr_ba_earlier'])
-his = his.merge(cardRatings.loc[:, ['matchID', 'batterid', 'oppo_bat_runs_card', 'oppo_bat_wkts_card']], on=['matchID', 'batterid'], how='left')
+cardRatings['ord_pr_ba_card'] = cardRatings['ord_pr_ba'].fillna(cardRatings['ord_pr_ba_earlier'])
+his = his.merge(cardRatings.loc[:, ['matchID', 'batterid', 'oppo_bat_runs_card', 'oppo_bat_wkts_card', 'ord_pr_ba_card']], on=['matchID', 'batterid'], how='left')
+# RA_FIX_NEWBAT=1 (b8, user 8 Nov 2026; default OFF): a batter who hasn't faced a ball yet gets the SAME rating he gets once he
+#   faces one - the order-adjusted rating (byOrderAdjusts at his expected v card position, as raw_data does above), not the
+#   plain card rating - so RA_Sum doesn't jump on his first ball (the one-ball 'new batter' swings in the price)
+if RA_FIX_BATTERS:   # not in yet: plain pre-match rating; in: x byOrderAdjusts at the position he came in at
+    raSumBatters.ratings(his, orderAdjusts)
+if RA_FIX_NEWBAT and not RA_FIX_BATTERS:
+    _card = his['oppo_bat_runs'].isna() & his['oppo_bat_runs_card'].notna()
+    _oa = his.loc[_card, ['carded']].assign(expected_ord_rounded=his.loc[_card, 'ord_pr_ba_card'].round()) \
+        .rename(columns={'carded': 'ord_real'}).reset_index() \
+        .merge(orderAdjusts.rename(columns={'expected_ord': 'expected_ord_rounded', 'ord': 'ord_real'}), on=['expected_ord_rounded', 'ord_real'], how='left') \
+        .set_index('index')
+    his.loc[_card, 'expected_ord_rounded'] = _oa['expected_ord_rounded']
+    his.loc[_card, 'oppo_bat_runs_preadj'] = his.loc[_card, 'oppo_bat_runs_card']
+    his.loc[_card, 'oppo_bat_wkts_preadj'] = his.loc[_card, 'oppo_bat_wkts_card']
+    his.loc[_card, 'oppo_bat_runs'] = his.loc[_card, 'oppo_bat_runs_card'] * _oa['runsAdjustRatio'].fillna(1.0)
+    his.loc[_card, 'oppo_bat_wkts'] = his.loc[_card, 'oppo_bat_wkts_card'] * _oa['wktsAdjustRatio'].fillna(1.0)
 his['oppo_bat_runs'] = his['oppo_bat_runs'].fillna(his['oppo_bat_runs_card'])
 his['oppo_bat_wkts'] = his['oppo_bat_wkts'].fillna(his['oppo_bat_wkts_card'])
 his['oppo_bat_runs'] = his['oppo_bat_runs'].fillna(1) #just setting oppo_bat_runs to br_tc for now so they are same as above, trying to work out where difference comes from
@@ -793,15 +908,53 @@ his['ord_upper'] = np.maximum(2, np.minimum(11, np.ceil(his['eff_ord'])))
 his['ord_lower'] = np.maximum(2, np.minimum(11, np.floor(his['eff_ord'])))
 his['ord_upper_prop'] = his['eff_ord'] - his['ord_lower']
 his['ord_lower_prop'] = 1 - his['ord_upper_prop']
+if raSumTablesApply.ON:
+    expr_pred = raSumTablesApply.card_table('women')
 expr_pred.rename(columns={'ord': 'ord_upper', 'er_tc_smooth': 'er_tc_smooth_upper', 'ew_tc_smooth': 'ew_tc_smooth_upper'}, inplace=True)
 his = his.merge(expr_pred.loc[:, ['ord_upper', 'inningBallsRemaining', 'totalInningWickets', 'er_tc_smooth_upper', 'ew_tc_smooth_upper']], on=('ord_upper', 'inningBallsRemaining', 'totalInningWickets'), how='left')
 expr_pred.rename(columns={'ord_upper': 'ord_lower', 'er_tc_smooth_upper': 'er_tc_smooth_lower', 'ew_tc_smooth_upper': 'ew_tc_smooth_lower'}, inplace=True)
 his = his.merge(expr_pred.loc[:, ['ord_lower', 'inningBallsRemaining', 'totalInningWickets', 'er_tc_smooth_lower', 'ew_tc_smooth_lower']], on=('ord_lower', 'inningBallsRemaining', 'totalInningWickets'), how='left')
 his['er_tc_smooth'] = (his['er_tc_smooth_upper'] * his['ord_upper_prop']) + (his['er_tc_smooth_lower'] * his['ord_lower_prop']) #this is exp runs for the batter, given their effective batting position, we only use this for people who aren't in yet
 his['ew_tc_smooth'] = (his['ew_tc_smooth_upper'] * his['ord_upper_prop']) + (his['ew_tc_smooth_lower'] * his['ord_lower_prop']) #this is exp runs for the batter, given their effective batting position, we only use this for people who aren't in yet
+if raSumTablesApply.ON:
+    raSumTablesApply.card_scale(his, _kInBat)
 expr_pred.rename(columns={'ord_lower': 'ord', 'er_tc_smooth_lower': 'er_tc_smooth', 'ew_tc_smooth_lower': 'ew_tc_smooth'}, inplace=True) #returing this to how it was before in case I want to use it again
 his['er_tc_smooth'] = np.where(his['batsmanName'] == his['batter'], his['er_tc_smooth_basic'], his['er_tc_smooth']) ###we do this to use the er_tc which is derived from just in now data, which will be more accurate for in batters than the model which looks at batters who aren't in yet as well.
+# RA_FIX_STRIKE=1 (b8, user 8 Nov 2026; default OFF): the NON-striker at the crease gets the same in-batter value as the striker
+#   (in-batter table / basic curve at the balls remaining, wickets and HIS own position), not the card table at a shifted eff_ord -
+#   otherwise a batter's value jumps every time the strike changes (the one-ball RA_Sum swings in the price)
+if RA_FIX_STRIKE:
+    _ns = (his['nonstrikerName'] == his['batter']).to_numpy()
+    # his position = the one the striker lookup uses for him (raw_data's ord, max 2, from the balls he faced in this innings);
+    # a non-striker who hasn't faced yet: his card position (max 2) - the lineup's carded can differ from the real order
+    _ordSeen = raw_data.loc[raw_data['batsmanName'].notna(), ['matchID', 'inningNumber', 'batsmanName', 'ord']] \
+        .drop_duplicates(['matchID', 'inningNumber', 'batsmanName']).rename(columns={'batsmanName': 'batter', 'ord': '_ordNs'})
+    _nsRows = his.loc[_ns, ['matchID', 'inningNumber', 'batter', 'carded', 'inningBallsRemaining', 'totalInningWickets', 'year']].reset_index() \
+        .merge(_ordSeen, on=['matchID', 'inningNumber', 'batter'], how='left').set_index('index')
+    _nsRows['_ordNs'] = _nsRows['_ordNs'].fillna(_nsRows['carded'])
+    if raSumTablesApply.ON:
+        _er, _ew = raSumTablesApply.inbat_values(_nsRows.loc[his.index[_ns]], 'women', _kInBat, '_ordNs')
+    else:
+        _bp, _bm, _bm2 = _basicFit
+        _X = _bp.fit_transform(_nsRows.loc[his.index[_ns], ['inningBallsRemaining', 'totalInningWickets', '_ordNs']].rename(columns={'_ordNs': 'ord'}))
+        _er, _ew = np.maximum(0, _bm.predict(_X)), np.maximum(0, _bm2.predict(_X))
+    his.loc[_ns, 'er_tc_smooth'] = _er
+    his.loc[_ns, 'ew_tc_smooth'] = _ew
+    print(f'RA_FIX_STRIKE: non-striker in-batter value on {_ns.sum():,} rows', flush=True)
 his['ew_tc_smooth'] = np.where(his['batsmanName'] == his['batter'], his['ew_tc_smooth_basic'], his['ew_tc_smooth']) ###we do this to use the er_tc which is derived from just in now data, which will be more accurate for in batters than the model which looks at batters who aren't in yet as well.
+# RA_FIX_BATTERS: both batters at the crease take the in-batter value at the position they came in at (max 2), from the ball
+#   they arrive - not the ball data's 'ord' for the striker and another rule for the non-striker
+if RA_FIX_BATTERS:
+    _in = (his['in_now'] == 1).to_numpy()
+    _inRows = his.loc[_in, ['inningBallsRemaining', 'totalInningWickets', 'year', 'carded']].assign(_ordIn=lambda q: np.maximum(2, q['carded']))
+    if raSumTablesApply.ON:
+        _er, _ew = raSumTablesApply.inbat_values(_inRows, 'women', _kInBat, '_ordIn')
+    else:
+        _bp, _bm, _bm2 = _basicFit
+        _X = _bp.fit_transform(_inRows[['inningBallsRemaining', 'totalInningWickets', '_ordIn']].rename(columns={'_ordIn': 'ord'}))
+        _er, _ew = np.maximum(0, _bm.predict(_X)), np.maximum(0, _bm2.predict(_X))
+    his.loc[_in, 'er_tc_smooth'] = _er
+    his.loc[_in, 'ew_tc_smooth'] = _ew
 
 # apply 'out' here - previously only used for extra_ord/eff_ord above, never to stop a batter's
 # own expected FUTURE contribution from accumulating for the rest of the inningNumber once they're
@@ -818,6 +971,7 @@ new_data = pd.pivot_table(new_data, values=['rar_bat', 'raw_bat',  'rar_ground_s
 
 new_data['RA_sum'] = new_data['rar_bat'] + new_data['raw_bat'] + new_data['rar_ground_sum'] + new_data['raw_ground_sum'] + new_data['rar_bowl_sum'] + new_data['raw_bowl_sum'] + new_data['rar_bbl_sum'] + new_data['raw_bbl_sum']
 new_data['RA_sum_nonDay'] = new_data['rar_bat'] + new_data['raw_bat'] + new_data['rar_ground_sum_nonDay'] + new_data['raw_ground_sum_nonDay'] + new_data['rar_bowl_sum'] + new_data['raw_bowl_sum'] + new_data['rar_bbl_sum'] + new_data['raw_bbl_sum']
+raSumCurves.save_components('women', new_data)   # RA_Sum parts per ball, for the live RA_Sum check (b8, 3 Nov 2026)
 
 raw_data_for_hundredAdjusts = raw_data_og.merge(new_data.loc[:, ['ID', 'rar_bat', 'raw_bat',  'rar_ground_sum', 'raw_ground_sum', 'rar_ground_sum_nonDay', 'raw_ground_sum_nonDay', 'rar_bowl_sum', 'raw_bowl_sum', 'rar_bbl_sum', 'raw_bbl_sum', 'RA_sum', 'RA_sum_nonDay']], on='ID', how='left')
 
@@ -837,7 +991,9 @@ raw_data_for_hundredAdjusts = raw_data_for_hundredAdjusts.merge(raw_data.loc[:, 
 
 raw_data_for_hundredAdjusts_test1 = raw_data_for_hundredAdjusts[raw_data_for_hundredAdjusts.competition == 'The Hundred (Women\'s Comp)']
 
-dataClean_w = raw_data_for_hundredAdjusts.drop(columns=['rar_bat', 'raw_bat',  'rar_ground_sum', 'raw_ground_sum', 'rar_ground_sum_nonDay', 'raw_ground_sum_nonDay', 'rar_bowl_sum', 'raw_bowl_sum', 'rar_bbl_sum', 'raw_bbl_sum'])
+# rar_ground_sum, rar_ground_sum_nonDay and rar_bowl_sum stay in (b8, 8 Nov 2026): matchPredictions_w takes the first innings' carry
+#   out of the chasers' RA_Sum with them (the chase priced at the pitch known so far)
+dataClean_w = raw_data_for_hundredAdjusts.drop(columns=['rar_bat', 'raw_bat', 'raw_ground_sum', 'raw_ground_sum_nonDay', 'raw_bowl_sum', 'rar_bbl_sum', 'raw_bbl_sum'])
 dataClean_w['totalInningRunsToComeAdj'] = dataClean_w['totalInningRunsToCome'] - dataClean_w['RA_sum']
 dataClean_w['runsRequiredAdj'] = dataClean_w['runsRequired'] - dataClean_w['RA_sum']
 dataClean_w['totalInningRunsToComeAdj_nonDay'] = dataClean_w['totalInningRunsToCome'] - dataClean_w['RA_sum_nonDay']
@@ -845,11 +1001,14 @@ dataClean_w['runsRequiredAdj_nonDay'] = dataClean_w['runsRequired'] - dataClean_
 dataClean_w = dataClean_w.rename(columns={'RA_sum': 'RA_Sum', 'RA_sum_nonDay': 'RA_Sum_nonDay', 'ord_pr_ba': 'expected_ord'})
 
 
-dataClean_w.to_csv(PROJECT_ROOT / 'women/expBall&runsToCome/data/Cleaned_t20bbb3_adjusted_runs_to_come_w.csv', index=False)
+# RA_SUM_OUT_TAG (b8, 3 Nov 2026): a trial run writes Cleaned_t20bbb3_adjusted_runs_to_come_w{tag}.csv only (no bias grids or saved curves)
+_RA_TAG = __import__('os').environ.get('RA_SUM_OUT_TAG', '')
+dataClean_w.to_csv(PROJECT_ROOT / f'women/expBall&runsToCome/data/Cleaned_t20bbb3_adjusted_runs_to_come_w{_RA_TAG}.csv', index=False)
 
 # runs-to-come bias grids (raw t20_inruns baseline, and RA_Sum + adjusted baseline) - prod_model/biasGrid.py
 import biasGrid
-biasGrid.run(dataClean_w, 'women')
+if not _RA_TAG:
+    biasGrid.run(dataClean_w, 'women')
 
 
 

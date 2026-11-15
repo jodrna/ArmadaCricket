@@ -12,7 +12,7 @@ from pathlib import Path
 from datetime import timedelta, date
 import pandas as pd
 import numpy as np
-from db import engine
+from db import engine, copy_df, read_sql_copy
 from paths import PROJECT_ROOT
 user_name = Path.home()
 
@@ -47,7 +47,7 @@ else:
 # Get ball-by-ball data
 # -------------------------
 sql_query = '''
-select matchid as "matchID", id as "ID", tier, date, year, competition, venue, host, home, away, battingteam as "battingTeam", innings as "inningNumber",
+select matchid as "matchID", id as "ID", tier, date, year, competition, venue, venueid, host, home, away, battingteam as "battingTeam", innings as "inningNumber",
        ball, delivery2, runs as "totalRuns", score as "totalInningRuns", t_runs as "totalInningRunsEnd", wicket as "isWicket",
        wickets as "totalInningWickets", t_wickets as "totalInningWicketsEnd", ballsremaining as "inningBallsRemaining", target, reduced, max_balls,
        noball as "noballRuns", wide as "wideRuns", ord, byes as "byeRuns", legbyes as "legbyeRuns", innperiod as "inningPhase",
@@ -62,11 +62,7 @@ order by matchid, innings, id
 '''
 
 with engine.connect() as connection:
-    allData = pd.read_sql_query(
-        sql_query,
-        con=connection,
-        params=(format_date,)
-    )
+    allData = read_sql_copy(sql_query, (format_date,), connection)   # COPY download, faster through the tunnel (b8, user 28 Oct 2026)
 allData['date'] = pd.to_datetime(allData['date'], errors='raise')
 allData = allData.sort_values(by=['matchID', 'inningNumber', 'delivery2']).reset_index(drop=True)
 
@@ -271,13 +267,15 @@ allData = allData.drop_duplicates(subset=['ID'])
 # -------------------------
 # Order columns
 # -------------------------
-allData = allData.loc[:, ['matchID', 'ID', 'tier', 'date', 'year', 'competition', 'venue', 'host', 'home', 'away', 'battingTeam', 'inningNumber', 'totalRuns',
+allData = allData.loc[:, ['matchID', 'ID', 'tier', 'date', 'year', 'competition', 'venue', 'venueid', 'host', 'home', 'away', 'battingTeam', 'inningNumber', 'totalRuns',
                      'totalInningRuns', 'totalInningRunsEnd', 'isWicket', 'totalInningWickets', 'totalInningWicketsEnd', 'inningBallsRemaining', 'target', 'noballRuns', 'wideRuns',
                      'ord', 'byeRuns', 'legbyeRuns', 'inningPhase', 'isWicketBowler', 'realexprbat', 'realexpwbat', 'realexprbowl', 'realexpwbowl', 'rating_sample_size',
                     'major_nation', 'batsmanBallsFaced',
                      'ovrexpr', 'ovrexpw', 'batsmanName', 'bowler', 'batterid', 'nonstrikerid',
 'bowlerid', 'nonstrikerName', 'extra', 'true_score', 'comp', 'totalInningRunsToCome', 'result', 'delivery2',
-                     'overNumber', 'daysGroup', 'overBallNumber', 'inningBallNumber', 'ball', 'isPowerplay', 'isValid', 'isWide', 'isNoball', 'sample',
+                     'overNumber', 'daysGroup', 'overBallNumber', 'inningBallNumber', 'ball', 'isPowerplay',
+                     'isPowerSurge',   # kept for 2_adjData's BBL surge (b8, 25 Oct 2026: it was pulled above but dropped here, so every men's surge over read as 0)
+                     'isValid', 'isWide', 'isNoball', 'sample',
                      'totalInningWicketsToCome', 'batsmanRuns', 'isWicketRunOut', 'chaseWin', 'runsRequired']]
 
 
@@ -327,16 +325,11 @@ if run_type == 1:
     with engine.begin() as connection:
         # wkt_value_sum_smooth isn't built here (it's filled outside this script), so keep its existing values across the
         # rebuild by ball id; new balls get it empty until that runs
-        existing = pd.read_sql_query(text("SELECT id_clean_a, wkt_value_sum_smooth FROM player_ratings.t20_bbb_clean"), connection)
+        existing = pd.read_sql_query(text("SELECT id_clean_a, wkt_value_sum_smooth FROM player_ratings.t20_bbb_clean"), connection)   # not COPY: slower here (2 number columns; 145 s v 110 s, b8 29 Oct 2026)
         sqlupload = sqlupload.merge(existing.drop_duplicates('id_clean_a'), on='id_clean_a', how='left')
         connection.execute(text("TRUNCATE TABLE player_ratings.t20_bbb_clean"))
-        sqlupload.to_sql(
-            "t20_bbb_clean",
-            con=connection,
-            schema="player_ratings",
-            if_exists='append',
-            index=False
-        )
+        # COPY, not to_sql - to_sql took 46 min through the tunnel on 28 Oct and the connection dropped (b8, user 28 Oct 2026)
+        copy_df(sqlupload, 'player_ratings.t20_bbb_clean', connection)
 
         connection.execute(text("""
             UPDATE match_data.t20_bbb a

@@ -12,7 +12,7 @@ from pathlib import Path
 from datetime import timedelta, date
 import pandas as pd
 import numpy as np
-from db import engine
+from db import engine, copy_df, read_sql_copy
 from paths import PROJECT_ROOT
 user_name = Path.home()
 
@@ -48,7 +48,7 @@ else:
 # Get ball-by-ball data
 # -------------------------
 sql_query = '''
-select matchid as "matchID", id as "ID", tier, date, year, competition, venue, host, home, away, battingteam as "battingTeam", innings as "inningNumber",
+select matchid as "matchID", id as "ID", tier, date, year, competition, venue, venueid, host, home, away, battingteam as "battingTeam", innings as "inningNumber",
        ball, delivery2, runs as "totalRuns", score as "totalInningRuns", t_runs as "totalInningRunsEnd", wicket as "isWicket",
        wickets as "totalInningWickets", t_wickets as "totalInningWicketsEnd", ballsremaining as "inningBallsRemaining", target, reduced, max_balls,
        noball as "noballRuns", wide as "wideRuns", ord, byes as "byeRuns", legbyes as "legbyeRuns", innperiod as "inningPhase",
@@ -63,11 +63,7 @@ order by matchid, innings, id
 '''
 
 with engine.connect() as connection:
-    allData = pd.read_sql_query(
-        sql_query,
-        con=connection,
-        params=(format_date,)
-    )
+    allData = read_sql_copy(sql_query, (format_date,), connection)   # COPY download, faster through the tunnel (b8, user 28 Oct 2026)
 allData['date'] = pd.to_datetime(allData['date'], errors='raise')
 allData = allData.sort_values(by=['matchID', 'inningNumber', 'delivery2']).reset_index(drop=True)
 
@@ -275,6 +271,7 @@ allData = allData.loc[:, [
     'year',
     'competition',
     'venue',
+    'venueid',
     'host',
     'home',
     'away',
@@ -358,13 +355,8 @@ if run_type == 1:
 
     with engine.begin() as connection:
         connection.execute(text("TRUNCATE TABLE player_ratings.w_t20_bbb_clean"))
-        sqlupload.to_sql(
-            "w_t20_bbb_clean",
-            con=connection,
-            schema="player_ratings",
-            if_exists='append',
-            index=False
-        )
+        # COPY, not to_sql - to_sql took 46 min through the tunnel on 28 Oct and the connection dropped (b8, user 28 Oct 2026)
+        copy_df(sqlupload, 'player_ratings.w_t20_bbb_clean', connection)
 
         connection.execute(text("""
             UPDATE match_data.w_t20_bbb a
@@ -430,10 +422,11 @@ else:
         connection.execute(text("DROP TABLE player_ratings.w_t20_bbb_clean_temp"))
 
     allData = allData.sort_values(by='date', ascending=False)
-    date = allData.head(1)
-    date['date_of_run'] = pd.Timestamp(date.today())
-    date = date.loc[:,['date', 'date_of_run']]
-    date.to_csv(PROJECT_ROOT / 'Women/expBall&runsToCome/auxiliaries/latest_data_clean_w.csv', index=False)
+    # named latest, not date: a DataFrame called date hid the datetime.date import, so date.today() crashed (e9, 22 Oct 2026)
+    latest = allData.head(1).copy()
+    latest['date_of_run'] = pd.Timestamp(date.today())
+    latest = latest.loc[:, ['date', 'date_of_run']]
+    latest.to_csv(PROJECT_ROOT / 'Women/expBall&runsToCome/auxiliaries/latest_data_clean_w.csv', index=False)
 
 
 connection.close()
